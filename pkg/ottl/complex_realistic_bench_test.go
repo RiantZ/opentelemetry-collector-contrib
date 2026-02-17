@@ -30,6 +30,7 @@ import (
 	"fmt"
 	"math/rand"
 	"runtime"
+	"syscall"
 	"testing"
 	"time"
 
@@ -140,6 +141,48 @@ func createSetFactory() Factory[*benchContext] {
 			}, nil
 		},
 	)
+}
+
+const benchExpression = `set(my.int.value, my.int.status + 100) where ` +
+	`(my.int.status == STATUS_OK or my.int.status < STATUS_ERROR) and my.bool.enabled == true`
+
+func parseBenchStatement(t *testing.T) *Statement[*benchContext] {
+	t.Helper()
+	parser, err := NewParser(
+		CreateFactoryMap(createSetFactory()),
+		benchParsePath,
+		componenttest.NewNopTelemetrySettings(),
+		WithEnumParser[*benchContext](benchParseEnum),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stmts, err := parser.ParseStatements([]string{benchExpression})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return stmts[0]
+}
+
+// measureExecute runs stmt.Execute once and returns its duration and the number
+// of minor page faults observed during the call.
+type execResult struct {
+	duration time.Duration
+	faults   int64
+}
+
+func measureExecute(stmt *Statement[*benchContext], tCtx *benchContext, ctx context.Context) execResult {
+	tCtx.intValue = 0
+	tCtx.intStatus = int64(rand.Int() % 1000000)
+
+	var ruBefore, ruAfter syscall.Rusage
+	syscall.Getrusage(syscall.RUSAGE_SELF, &ruBefore)
+	start := time.Now()
+	_, _, _ = stmt.Execute(ctx, tCtx)
+	d := time.Since(start)
+	syscall.Getrusage(syscall.RUSAGE_SELF, &ruAfter)
+
+	return execResult{d, ruAfter.Minflt - ruBefore.Minflt}
 }
 
 // polluteAllCaches scans buf (should be >L3/SLC size) with read+write to evict
@@ -254,4 +297,47 @@ func TestExecuteComplexRealistic(t *testing.T) {
 	}
 
 	fmt.Printf("Time used for last evaluation: %v ", time.Since(start))
+}
+
+func TestColdStartExplained(t *testing.T) {
+	stmt1 := parseBenchStatement(t)
+	tCtx := &benchContext{intValue: 0, intStatus: 42, boolEnabled: true}
+	ctx := context.Background()
+
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+
+	log := func(label string, r execResult) {
+		fmt.Printf("%-45s time=%8v  page_faults=%d\n", label, r.duration, r.faults)
+	}
+
+	// 1. Demand paging: first call triggers minor page faults.
+	//    The OS loads closure code pages + itab data pages into RAM.
+	//    Expect: ~50µs, ~3-5 faults.
+	fmt.Printf("--- 1. Demand paging (first call ever) ---\n")
+	log("cold start", measureExecute(stmt1, tCtx, ctx))
+
+	// 2. Steady state: pages are loaded, caches are warm.
+	//    Expect: ~250ns, 0 faults.
+	fmt.Printf("--- 2. Steady state ---\n")
+	for range 5 {
+		log("warm", measureExecute(stmt1, tCtx, ctx))
+	}
+
+	// 3. Cache hierarchy: pollute L1/L2/L3 with 64MB of data + diverse code,
+	//    then measure. Pages are still mapped so 0 faults, but cache lines
+	//    must be re-fetched from RAM → partial regression (~5µs, not ~50µs).
+	fmt.Printf("--- 3. Cache hierarchy (64MB pollution) ---\n")
+	pollutionBuf := make([]byte, 64*1024*1024)
+	runtime.GC()
+	polluteAllCaches(pollutionBuf)
+	log("after cache pollution", measureExecute(stmt1, tCtx, ctx))
+	log("re-warmed", measureExecute(stmt1, tCtx, ctx))
+
+	// 4. Per-code-path: a separately-parsed statement using the same expression
+	//    is immediately fast because it shares the same compiled code pages.
+	//    Expect: ~250ns, 0 faults.
+	fmt.Printf("--- 4. Per-code-path (second statement) ---\n")
+	stmt2 := parseBenchStatement(t)
+	log("stmt2 first call (same code pages)", measureExecute(stmt2, tCtx, ctx))
 }
