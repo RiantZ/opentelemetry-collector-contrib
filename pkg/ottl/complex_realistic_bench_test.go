@@ -29,6 +29,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"math/rand"
+	"runtime"
 	"testing"
 	"time"
 
@@ -227,15 +228,15 @@ func TestExecuteComplexRealistic(t *testing.T) {
 		}
 		elapsed := time.Since(start)
 		fmt.Printf("Iterations: %d, Time: %v\n", i, elapsed)
-		//WARNING:AZH: to improve performance 100x - remove sleep ;)
-		time.Sleep(100 * time.Millisecond)
+		//WARNING:AZH: to reduce performance 100x - uncomment sleep ;)
+		//time.Sleep(100 * time.Millisecond)
 	}
 
 	//pollutionBuf := make([]byte, 64*1024*1024)
 	//runtime.GC()
 	//polluteAllCaches(pollutionBuf)
-	//WARNING:AZH: to improve performance 100x - remove sleep ;)
-	time.Sleep(2 * time.Second)
+	//WARNING:AZH: to reduce performance 100x - uncomment sleep ;)
+	//time.Sleep(2 * time.Second)
 
 	// Run the test
 	start := time.Now()
